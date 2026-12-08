@@ -1372,6 +1372,9 @@
   // --- shared view: Claude's reads and actions run here, in the owner's own live view ---
   // Splunk's event list holds raw event text, which stays on this computer.
   const NOT_FOR_MODEL = '[data-view^="views/shared/eventsviewer"], .shared-eventsviewer, .raw-event, .json-event, td.event, script, style, noscript, svg, template';
+  // Chart SVG stays out, except the number a Splunk single-value card draws: its <text class="single-result">.
+  const SVG_TEXT_FOR_MODEL = 'text.single-result';
+  const READ_LIMITS = {elements: 400, text: 20000};
   const INTERACTIVE = 'a[href], button, input, select, textarea, [role=button], [role=tab], [role=menuitem], [role=link], [role=checkbox], [role=option], [role=combobox], [role=switch]';
   const pageRun = {executed: new Set(), paused: false, tookOver: false};
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -1386,22 +1389,25 @@
   function visibleText(doc) {
     const view = doc.defaultView;
     const shown = new Map();
+    // A single-value card's SVG is let through only on the way to its single-result text (see textShown).
+    const passesSvg = el => el.matches('svg') && el.querySelector(SVG_TEXT_FOR_MODEL);
     const isShown = el => {
       if (!shown.has(el)) {
         const style = view.getComputedStyle(el);
         shown.set(el, el.getClientRects().length > 0 && style.visibility !== 'hidden' && Number(style.opacity) !== 0
-          && el.getAttribute('aria-hidden') !== 'true' && !el.matches(NOT_FOR_MODEL) && !el.matches('input[type=password]')
+          && el.getAttribute('aria-hidden') !== 'true' && (!el.matches(NOT_FOR_MODEL) || passesSvg(el)) && !el.matches('input[type=password]')
           && (el === doc.body || !el.parentElement || isShown(el.parentElement)));
       }
       return shown.get(el);
     };
+    const textShown = el => isShown(el) && (!el.closest('svg') || Boolean(el.closest(SVG_TEXT_FOR_MODEL)));
     const blockOf = el => { while (el !== doc.body && view.getComputedStyle(el).display.startsWith('inline')) el = el.parentElement; return el; };
     const lines = [];
     let block = null, size = 0;
     const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node && size < 9000; node = walker.nextNode()) {
+    for (let node = walker.nextNode(); node && size < READ_LIMITS.text + 1000; node = walker.nextNode()) {
       const piece = node.nodeValue.replace(/\s+/g, ' ').trim();
-      if (!piece || !node.parentElement || !isShown(node.parentElement)) continue;
+      if (!piece || !node.parentElement || !textShown(node.parentElement)) continue;
       const owner = blockOf(node.parentElement);
       if (owner === block) lines[lines.length - 1] += ` ${piece}`; else lines.push(piece);
       block = owner; size += piece.length + 1;
@@ -1416,7 +1422,7 @@
     const elements = [];
     let omittedFields = 0;
     for (const el of doc.querySelectorAll(INTERACTIVE)) {
-      if (elements.length >= 150 || !visible(el) || el.closest(NOT_FOR_MODEL)) continue;
+      if (elements.length >= READ_LIMITS.elements || !visible(el) || el.closest(NOT_FOR_MODEL)) continue;
       if (!el.dataset.observerRef) el.dataset.observerRef = `e${next++}`;
       const tag = el.tagName.toLowerCase();
       const type = tag === 'input' ? (el.type || 'text') : tag === 'button' ? (el.type === 'submit' ? 'submit' : '') : '';
@@ -1431,7 +1437,7 @@
     const text = visibleText(doc);
     const path = frame.contentWindow.location.pathname + frame.contentWindow.location.search;
     const omitted = [omittedEvents ? `${omittedEvents} raw event(s) on screen were left out` : '', omittedFields ? 'password values hidden' : ''].filter(Boolean).join('; ');
-    return {url: path, title: doc.title, text: text.slice(0, 8000), elements, omitted, login_page: /\/account\/login/.test(path),
+    return {url: path, title: doc.title, text: text.slice(0, READ_LIMITS.text), elements, omitted, login_page: /\/account\/login/.test(path),
       summary: `${doc.title || path} · ${elements.length} elements`};
   }
   function highlight(el) {
