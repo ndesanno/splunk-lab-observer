@@ -75,7 +75,9 @@ class PageTest(unittest.TestCase):
         reading = self.seen["reading"]
         self.assertIn("Visible heading", reading["text"])
         self.assertIn("Results ready", reading["text"])  # inline pieces stay on one line
-        for hidden in ("Hidden banner", "Hidden menu", "Invisible note", "raw event text", "alice", "secret", "hiddenScriptText"):
+        self.assertIn("1,024", reading["text"])  # a single-value card's number, drawn in SVG
+        for hidden in ("Hidden banner", "Hidden menu", "Invisible note", "raw event text", "alice", "secret", "hiddenScriptText",
+                       "sparkline note", "chart axis label"):  # other SVG text stays out
             self.assertNotIn(hidden, reading["text"])
         self.assertEqual(reading["labels"][:2], ["Save As", "Datasets"])
         self.assertIn("raw event", reading["omitted"])
