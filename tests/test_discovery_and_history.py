@@ -158,7 +158,7 @@ class ReplayTest(unittest.TestCase):
                 self.assertFalse(at["components"]["p-uf"]["capture_at_time"]["missing"])
                 self.assertIn(("p-sh1", "container_state", "exited"), {(c["component"], c["signal"], c["current"]) for c in at["changes"]})
 
-                _status, later = call(observer.server_port, "GET", "/observer/api/at?time=2026-11-08T12:30:00Z")
+                _status, later = call(observer.server_port, "GET", "/observer/api/at?time=2026-11-08T17:30:00Z")
                 self.assertEqual(later["components"]["p-sh1"]["container"]["value"]["state"], "exited")
                 self.assertTrue(later["components"]["p-sh1"]["capture_at_time"]["missing"])
 
@@ -180,6 +180,7 @@ class HistoryTest(unittest.TestCase):
         self.source = FakeSource()
         self.lab = Lab(self.source, self.store)
         self.monitor = Monitor(self.lab, self.store)
+        self.monitor.proc = Path(self.temp.name) / "no-proc"  # the host's own load would add changes
         self.monitor.discover()
         self.router = start_router()
         self.observer = start(create_server(("127.0.0.1", 0), f"http://127.0.0.1:{self.router.server_port}",

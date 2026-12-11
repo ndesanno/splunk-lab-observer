@@ -120,6 +120,8 @@ class FakeRouterHandler(BaseHTTPRequestHandler):
             return
         self.server.last_cookie = self.headers.get("Cookie", "")
         self.server.connections.add(self.client_address)
+        if self._splunk_session():
+            return
         if self.path.endswith("/stream"):  # a reply without a length, sent in pieces as Splunk streams results
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
@@ -152,9 +154,37 @@ class FakeRouterHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        self.server.last_cookie = self.headers.get("Cookie", "")
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self._splunk_session():
+            return
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def _splunk_session(self):
+        """Splunk Web's own API under /splunkd/__raw/: 401 for an expired session (cookie "gone"),
+        and for a change sent with a stale CSRF token (cookie "stale"). A page of a signed-out
+        session is sent to the sign-in page."""
+        cookie = self.headers.get("Cookie", "")
+        status = None
+        if "/splunkd/__raw/" in self.path:
+            status = 401 if "gone" in cookie or (self.command == "POST" and "stale" in cookie) else 200
+        elif self.path.endswith("/app/search/search") and "gone" in cookie:
+            self.send_response(303)
+            self.send_header("Location", self.path.split("/app/")[0] + "/account/login?return_to=x")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        if status is None:
+            return False
+        body = b'{"messages":[]}'
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return True
 
     def log_message(self, *_args):
         pass

@@ -270,6 +270,31 @@ def screens_from_nav(app):
     return screens
 
 
+def app_label(app):
+    build = f" build {app['build']}" if app.get("build") else ""
+    return f"{app.get('version') or '?'}{build}{' (disabled)' if app.get('disabled') else ''}"
+
+
+def app_drift(group, components):
+    """Apps whose version, build or enabled state differs between a cluster's members (a cluster
+    manager is not one of its peers). Returns [{"app", "versions": {member: "1.2 build 3" | None}}]."""
+    members = [name for name in group["members"] if name != group.get("manager") and name in components]
+    installed = {}
+    for name in members:
+        apps = components[name]["facts"].get("installed_apps")
+        if not apps:
+            return []  # a member whose apps were not read: nothing can be compared
+        installed[name] = {app["app"]: app_label(app) for app in apps["value"]}
+    if len(installed) < 2:
+        return []
+    drift = []
+    for app in sorted(set().union(*installed.values())):
+        versions = {name: installed[name].get(app) for name in members}
+        if len(set(versions.values())) > 1:
+            drift.append({"app": app, "versions": versions})
+    return drift
+
+
 def entries(payload):
     return [entry for entry in payload.get("entry", [])]
 
@@ -336,6 +361,8 @@ class Lab:
             if "heavyweight_forwarder" in (component["facts"].get("server_roles") or {}).get("value", []) and running:
                 relationships.extend(self._discover_forwarder(name, "/opt/splunk", checked_at, errors))
         groups = self._merge_groups(groups)
+        for group in groups:
+            group["app_drift"] = app_drift(group, components)
         relationships = [item for item in relationships if item["to"] in components and item["from"] in components]
         with self.lock:
             self.registry = {
@@ -374,8 +401,19 @@ class Lab:
             peers, peers_source = self._get(name, "/services/cluster/manager/peers", problems)
             members = [entry["content"].get("label") for entry in entries(peers)] if peers else []
             group_id = f"indexer-cluster:{name}"
+            health, _ = self._get(name, "/services/cluster/manager/health", problems)
+            info, _ = self._get(name, "/services/cluster/manager/info", problems)
+            health = entries(health)[0]["content"] if health else {}
+            info = entries(info)[0]["content"] if info else {}
+            flag = lambda value: None if value is None else str(value).lower() in {"1", "true"}
+            state = {"replication_factor_met": flag(health.get("replication_factor_met")),
+                     "search_factor_met": flag(health.get("search_factor_met")),
+                     "all_peers_are_up": flag(health.get("all_peers_are_up")),
+                     "all_data_is_searchable": flag(health.get("all_data_is_searchable")),
+                     "maintenance_mode": flag(info.get("maintenance_mode")),
+                     "rolling_restart": flag(info.get("rolling_restart_flag"))}
             groups.append({"id": group_id, "type": "indexer_cluster", "label": label, "manager": name,
-                           "members": [name, *members], "source": peers_source or config_source, "checked_at": checked_at})
+                           "members": [name, *members], "state": state, "source": peers_source or config_source, "checked_at": checked_at})
             for member in members:
                 status = next(entry["content"].get("status") for entry in entries(peers) if entry["content"].get("label") == member)
                 relationships.append({"from": name, "to": member, "type": "manages indexer peer",
@@ -385,12 +423,15 @@ class Lab:
             if status:
                 body = entries(status)[0]["content"]
                 captain = body.get("captain", {}).get("label")
+                captain_state = body.get("captain", {})
                 members = sorted(peer.get("label") for peer in body.get("peers", {}).values())
                 config, _ = self._get(name, "/services/shcluster/config", problems)
                 label = entries(config)[0]["content"].get("shcluster_label") if config else None
                 facts["shc_captain"] = fact(captain, status_source, checked_at)
                 groups.append({"id": f"search-head-cluster:{label or captain}", "type": "search_head_cluster",
                                "label": label, "captain": captain, "members": members,
+                               "state": {"rolling_restart": captain_state.get("rolling_restart_flag"),
+                                         "service_ready": captain_state.get("service_ready_flag")},
                                "source": status_source, "checked_at": checked_at})
         if "shc_deployer" in roles or "deployer" in roles:
             facts["deployer"] = fact(True, source, checked_at)

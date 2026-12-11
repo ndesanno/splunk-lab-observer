@@ -157,6 +157,16 @@ class Inbox:
                     continue
         return sorted(found, key=lambda item: item["uploaded_at"], reverse=True)
 
+    def version(self):
+        """Changes whenever an item is added, changed or removed (also by another process)."""
+        marks = []
+        for path in self.folder.iterdir():
+            try:
+                marks.append((path.name, (path / "item.json").stat().st_mtime_ns))
+            except OSError:
+                continue
+        return hashlib.sha256(json.dumps(sorted(marks)).encode()).hexdigest()[:12]
+
     # --- owner -------------------------------------------------------------------------
 
     def receive(self, stream, length, name, note=""):
