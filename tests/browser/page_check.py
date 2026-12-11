@@ -57,6 +57,28 @@ with sync_playwright() as playwright:
     out["preview_focus"] = {"mode": page.locator(".focus").get_attribute("data-mode"), "hash": page.evaluate("location.hash")}
     page.keyboard.press("Escape")
 
+    # The lab at a glance, sections by site, and updates pushed by the observer.
+    page.wait_for_function("eventsOpen()", timeout=10000)
+    out["glance"] = {"statusbar": page.locator("#statusbar").inner_text(), "site_heads": page.locator(".site-head h3").all_inner_texts(),
+                     "states": page.evaluate("[...document.querySelectorAll('.tile')].map(node => node.dataset.state)")}
+
+    # A live view whose Splunk session ends says so on its tile, and the alert goes once a call works again.
+    page.evaluate(f"document.cookie = 'splunkd_8000=gone; path=/lab/{live}/'")
+    page.evaluate(f"fetch('/lab/{live}/en-US/splunkd/__raw/services/search/jobs')")
+    page.wait_for_selector(f".tile[data-id='{live}'] .tile-alert", timeout=10000)
+    out["signed_out"] = {"alert": page.locator(f".tile[data-id='{live}'] .tile-alert").inner_text(), "statusbar": page.locator("#statusbar").inner_text()}
+    page.evaluate(f"document.cookie = 'splunkd_8000=fine; path=/lab/{live}/'")
+    page.evaluate(f"fetch('/lab/{live}/en-US/splunkd/__raw/services/search/jobs')")
+    page.wait_for_selector(f".tile[data-id='{live}'] .tile-alert", state="detached", timeout=10000)
+    out["signed_out"]["cleared"] = page.evaluate("document.querySelector('.tile iframe').contentWindow.marker")
+
+    # The theme button cycles light, dark and the system's choice.
+    themes = []
+    for _ in range(3):
+        page.locator("#theme").click()
+        themes.append([page.evaluate("document.documentElement.dataset.theme || ''"), page.evaluate("getComputedStyle(document.body).backgroundColor")])
+    out["themes"] = themes
+
     # Reload with the address of a focused view: it comes back focused, on the remembered screen.
     page.goto(f"{BASE}/observer/#focus={live}")
     page.reload()

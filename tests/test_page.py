@@ -71,6 +71,24 @@ class PageTest(unittest.TestCase):
         self.assertTrue(deep["src"].endswith("/en-US/app/search/rich"), deep)
         self.assertTrue(deep["focused"])
 
+    def test_the_lab_at_a_glance(self):
+        glance = self.seen["glance"]
+        self.assertIn("Lab", glance["statusbar"])
+        self.assertIn("live updates", glance["statusbar"])
+        self.assertIn("HQ", glance["site_heads"])
+        self.assertTrue(all(glance["states"]), glance)
+
+    def test_a_signed_out_live_view_says_so_until_splunk_answers_again(self):
+        signed_out = self.seen["signed_out"]
+        self.assertIn("signed this view out", signed_out["alert"])
+        self.assertIn("signed out of Splunk", signed_out["statusbar"])
+        self.assertEqual(signed_out["cleared"], "kept again")  # the live page was not reloaded
+
+    def test_the_theme_button_cycles(self):
+        themes = self.seen["themes"]
+        self.assertEqual([theme for theme, _color in themes], ["light", "dark", ""])
+        self.assertNotEqual(themes[0][1], themes[1][1])
+
     def test_a_reading_holds_only_what_is_on_screen(self):
         reading = self.seen["reading"]
         self.assertIn("Visible heading", reading["text"])

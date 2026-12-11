@@ -21,9 +21,12 @@ def now():
 
 def capture(browser, router, target):
     component, _, screen = target.partition("::")
+    chosen = bool(screen)
     screen = screen or "/en-US/app/launcher/home"
     base = f"{router}/lab/{component}"
-    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    # Wall previews are taken at a smaller scale (CAPTURE_SCALE); a chosen screen at full size.
+    scale = 1 if chosen else float(os.environ.get("CAPTURE_SCALE") or 1)
+    context = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=scale)
     page = context.new_page()
     try:
         page.goto(f"{base}/en-US/account/login?return_to=/lab/{component}{screen}", timeout=30000)

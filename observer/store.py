@@ -124,6 +124,26 @@ class Store:
             self.version += 1
         return observation_id
 
+    def changed_since(self, component, epoch, ignore=()):
+        """Whether any signal of a component changed after a moment, apart from the ignored ones."""
+        ignore = sorted(ignore)
+        with self.lock:
+            row = self.db.execute(
+                f"SELECT 1 FROM changes WHERE component = ? AND epoch > ? AND signal NOT IN ({','.join('?' * len(ignore)) or "''"}) LIMIT 1",
+                (component, epoch, *ignore)).fetchone()
+        return row is not None
+
+    def forget_signals_except(self, components):
+        """Drop the current signals of components no longer in the lab; their history stays."""
+        components = set(components)
+        with self.lock, self.db:
+            known = {row["component"] for row in self.db.execute("SELECT DISTINCT component FROM signals")}
+            gone = sorted(known - components)
+            self.db.executemany("DELETE FROM signals WHERE component = ?", [(name,) for name in gone])
+            if gone:
+                self.version += 1
+        return gone
+
     def observation(self, observation_id):
         with self.lock:
             row = self.db.execute("SELECT * FROM observations WHERE id = ?", (observation_id,)).fetchone()

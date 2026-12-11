@@ -10,6 +10,7 @@ import shutil
 import socket
 import ssl
 import threading
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import CookieError, SimpleCookie
@@ -23,9 +24,19 @@ from observer.store import utc_now
 
 
 PAGE = Path(__file__).with_name("view.html")
+STATIC = Path(__file__).with_name("static")
+STATIC_TYPES = {".css": "text/css; charset=utf-8", ".js": "application/javascript; charset=utf-8"}
+# An open page holds one event stream; it is ended after this long and the browser reconnects.
+EVENT_STREAM_SECONDS = 300
 LOGIN_PAGE = Path(__file__).with_name("login.html")
-# Previews are taken every 10 minutes; a gap beyond one and a half intervals counts as missing.
-MISSING_CAPTURE_SECONDS = 15 * 60
+# Previews are taken every hour, and an instance whose state has not changed is skipped for up to
+# three hours (see capture.py); an older preview counts as missing.
+MISSING_CAPTURE_SECONDS = 4 * 60 * 60
+# Splunk Web's own API calls; their answer tells whether the browser's Splunk session still works.
+SPLUNKD_PROXY_PATH = re.compile(r"^/lab/[^/]+/[a-z]{2}-[A-Z]{2}/splunkd/__raw/")
+LOGIN_REDIRECT = re.compile(r"/account/login")
+# A degraded health feature shared by at least this many instances (and half of them) is a lab-wide issue.
+SHARED_ISSUE_MINIMUM = 3
 COMPONENT_PATH = re.compile(r"^/lab/([A-Za-z0-9][A-Za-z0-9_.-]{0,62})/")
 COOKIE_ROOT_PATH = re.compile(r"(;\s*path=)/(?=;|$)", re.I)
 COMPRESSIBLE = ("text/", "application/json", "application/javascript")
@@ -34,6 +45,57 @@ IDLE_SECONDS = 75
 UPSTREAM_TIMEOUT_SECONDS = 60
 STALE_UPSTREAM = (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
+
+
+def static_version():
+    """A short tag of the page's stylesheet and script, which changes whenever either does."""
+    digest = hashlib.sha256()
+    for name in sorted(STATIC_TYPES):
+        for path in sorted(STATIC.glob(f"*{name}")):
+            stat = path.stat()
+            digest.update(f"{path.name}:{stat.st_size}:{stat.st_mtime_ns};".encode())
+    return digest.hexdigest()[:12]
+
+
+def component_state(component):
+    """One word for a component's condition on the wall, from its latest recorded status."""
+    status = component.get("status") or {}
+    container = (status.get("container") or {}).get("value") or {}
+    state = container.get("state") or (component["facts"].get("container_state") or {}).get("value")
+    if state != "running":
+        return "stopped"
+    if component["kind"] != "splunk_enterprise":
+        return "unhealthy" if container.get("health") == "unhealthy" else "running"
+    health = (status.get("splunk_health") or {}).get("value") or {}
+    if health.get("http_status") in {401, 403}:
+        return "no_access"
+    return health.get("health") if health.get("health") in {"green", "yellow", "red"} else "unknown"
+
+
+def health_summary(components, host=None):
+    """Counts of each condition, and degraded Splunk health features that many instances share.
+    On one host every container shares a disk, so one busy disk turns IOWait yellow everywhere:
+    shown once for the lab instead of as many yellow tiles."""
+    counts, reporting, features = {}, 0, {}
+    for component in components:
+        state = component_state(component)
+        counts[state] = counts.get(state, 0) + 1
+        health = ((component.get("status") or {}).get("splunk_health") or {}).get("value") or {}
+        if state in {"green", "yellow", "red"}:
+            reporting += 1
+            for feature, color in (health.get("degraded_features") or {}).items():
+                entry = features.setdefault(feature, {"feature": feature, "components": [], "worst": "yellow", "reasons": []})
+                entry["components"].append(component["id"])
+                if color == "red":
+                    entry["worst"] = "red"
+                for reason in ((health.get("reasons") or {}).get(feature) or "").split(";"):
+                    reason = " ".join(reason.split())
+                    if reason and reason.lower() not in {item.lower() for item in entry["reasons"]}:
+                        entry["reasons"].append(reason)
+    shared = [dict(entry, reasons=entry["reasons"][:3]) for entry in features.values()
+              if len(entry["components"]) >= SHARED_ISSUE_MINIMUM and len(entry["components"]) * 2 >= reporting]
+    return {"counts": counts, "reporting": reporting, "shared_issues": sorted(shared, key=lambda item: -len(item["components"])),
+            "host": host}
 
 
 class ObserverServer(ThreadingHTTPServer):
@@ -71,8 +133,31 @@ class ObserverServer(ThreadingHTTPServer):
         self.checks = checks
         self.inbox = inbox
         self.tls_context = context
+        self.closing = threading.Event()
         self.summary_cache = (None, None)  # (store version and background status, summary)
+        # Whether each component's Splunk session in the owner's browser still works, read from the
+        # answers its Splunk Web gets through this proxy: {component: {"state", "at", "detail"}}.
+        self.view_sessions = {}
+        self.view_sessions_lock = threading.Lock()
         super().__init__(address, ObserverHandler)
+
+    def note_view_session(self, component, state, detail=None, write=False):
+        with self.view_sessions_lock:
+            current = self.view_sessions.get(component, {}).get("state")
+            # A refused change stays shown until a change succeeds or the view signs in again;
+            # reading pages keeps working with a stale CSRF token.
+            if state == "signed_in" and current == "refused_changes" and not write:
+                return
+            if current != state:
+                self.view_sessions[component] = {"state": state, "at": utc_now(), "detail": detail}
+
+    def shutdown(self):
+        self.closing.set()  # ends open event streams, which would otherwise hold their threads
+        super().shutdown()
+
+    def server_close(self):
+        self.closing.set()
+        super().server_close()
 
     def process_request_thread(self, request, client_address):
         # Headers and body are written separately; on a kept connection the body would otherwise
@@ -165,13 +250,80 @@ class ObserverHandler(BaseHTTPRequestHandler):
                 ("Set-Cookie", f"{COOKIE_NAME}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict")
             ])
         elif self.path == "/observer/" and self.command == "GET":
-            self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8", cache="no-cache", revalidate=True)
+            page = PAGE.read_bytes().replace(b"@VERSION@", static_version().encode())
+            self._send(200, page, "text/html; charset=utf-8", cache="no-cache", revalidate=True)
+        elif self.path.startswith("/observer/static/") and self.command in {"GET", "HEAD"}:
+            self._static()
+        elif self.path == "/observer/api/events" and self.command == "GET":
+            self._events()
         elif self.path.startswith("/observer/"):
             self._observer_route()
         elif COMPONENT_PATH.match(self.path):
             self._proxy(browser_origin)
         else:
             self._send(404, b"Not found", "text/plain; charset=utf-8")
+
+    def _static(self):
+        """The page's stylesheet and script. The page names them with a version, so a browser keeps
+        them until they change instead of downloading 120 KB of script on every visit."""
+        parsed = urlsplit(self.path)
+        name = parsed.path.rsplit("/", 1)[-1]
+        target = STATIC / name
+        if "/" in parsed.path[len("/observer/static/"):] or target.suffix not in STATIC_TYPES or not target.is_file():
+            self._send(404, b"Not found", "text/plain; charset=utf-8")
+            return
+        current = parse_qs(parsed.query).get("v", [""])[0] == static_version()
+        self._send(200, target.read_bytes(), STATIC_TYPES[target.suffix],
+                   cache="private, max-age=31536000, immutable" if current else "no-cache", revalidate=not current)
+
+    def _event_marks(self):
+        """Small values that change when the page has something new to fetch."""
+        server = self.server
+        marks = {}
+        if server.store is not None:
+            with server.view_sessions_lock:
+                sessions = json.dumps(server.view_sessions, sort_keys=True)
+            marks["lab"] = [server.store.version, json.dumps([server.monitor.status if server.monitor else None,
+                                                              server.capture.status if server.capture else None], default=str), sessions]
+        if server.inbox is not None:
+            marks["inbox"] = server.inbox.version()
+        if server.store is not None:
+            latest = server.store.latest_run()
+            marks["live"] = [latest.get("id"), latest.get("status"), latest.get("updated_at")] if latest else None
+        return marks
+
+    def _events(self):
+        """Server-sent events: one open request per page that says when the lab, the inbox or a live
+        Claude session changed, in place of the page asking every few seconds."""
+        if self.server.store is None:
+            self._send(404, b"Not found", "text/plain; charset=utf-8")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        seen, quiet, started = {}, 0.0, time.monotonic()
+        try:
+            self.wfile.write(b"retry: 3000\n\n")
+            while time.monotonic() - started < EVENT_STREAM_SECONDS and not self.server.closing.is_set():
+                marks = self._event_marks()
+                changed = [name for name, value in marks.items() if seen.get(name, object()) != value]
+                for name in changed:
+                    self.wfile.write(f"event: {name}\ndata: {json.dumps(marks[name], default=str)}\n\n".encode())
+                seen = marks
+                if changed:
+                    quiet = 0.0
+                elif quiet >= 25:
+                    self.wfile.write(b": still here\n\n")  # keeps proxies and idle timers from closing the stream
+                    quiet = 0.0
+                self.wfile.flush()
+                self.server.closing.wait(1)
+                quiet += 1
+        except (OSError, ValueError):
+            pass
 
     # --- observer API ------------------------------------------------------------------
 
@@ -231,6 +383,7 @@ class ObserverHandler(BaseHTTPRequestHandler):
             except (OSError, RuntimeError, ValueError) as error:
                 self._json(502, {"error": str(error)[:200]})
                 return
+            self.server.note_view_session(parts[2], "signed_in", write=True)
             body = json.dumps({"account": operator.username, "component": parts[2], "signed_in_at": utc_now()}).encode()
             self.send_response(200)
             for header in cookies:
@@ -526,8 +679,10 @@ class ObserverHandler(BaseHTTPRequestHandler):
     def _cached_lab_summary(self):
         """The summary changes only when something is recorded, so open pages share one copy."""
         server = self.server
+        with server.view_sessions_lock:
+            sessions = json.dumps(server.view_sessions, sort_keys=True)
         key = (server.store.version, json.dumps([server.monitor.status if server.monitor else None,
-                                                 server.capture.status if server.capture else None], default=str))
+                                                 server.capture.status if server.capture else None], default=str), sessions)
         if server.summary_cache[0] != key:
             server.summary_cache = (key, self._lab_summary())
         return server.summary_cache[1]
@@ -552,6 +707,13 @@ class ObserverHandler(BaseHTTPRequestHandler):
             elif last_capture:
                 status["preview"] = status["capture"]
             component["status"] = status
+        for component in snapshot["components"]:
+            component["state"] = component_state(component)
+        host = store.latest("lab", "host")
+        snapshot["health"] = health_summary(snapshot["components"], host and {
+            "observed_at": host["observed_at"], "source": host["source"], "value": host["value"]})
+        with self.server.view_sessions_lock:
+            snapshot["view_sessions"] = json.loads(json.dumps(self.server.view_sessions))
         snapshot["monitor"] = self.server.monitor.status if self.server.monitor else None
         snapshot["capture"] = self.server.capture.status if self.server.capture else None
         snapshot["recent_changes"] = store.changes(limit=40)
@@ -771,6 +933,7 @@ class ObserverHandler(BaseHTTPRequestHandler):
         response_started = False
         try:
             response = self._upstream_response(body, headers)
+            self._note_view_session(component, response)
             # Without a length the body is sent in chunks as it arrives, which HTTP/1.0 clients cannot read.
             bodiless = self.command == "HEAD" or response.status in {204, 304} or response.status < 200
             sized = response.getheader("Content-Length") is not None
@@ -813,6 +976,28 @@ class ObserverHandler(BaseHTTPRequestHandler):
                 self.close_connection = True  # the reply was cut short; the browser must not wait for more
             else:
                 self._send(502, b"Component unavailable", "text/plain; charset=utf-8")
+
+    def _note_view_session(self, component, response):
+        """Read, from Splunk Web's own answers, whether the browser's Splunk session for a component
+        still works. A restart or an expired session otherwise looks like a page that loads but whose
+        every search fails; a refused POST with working GETs is a stale CSRF token."""
+        path = urlsplit(self.path).path
+        write = self.command in {"POST", "PUT", "PATCH", "DELETE"}
+        state = detail = None
+        if SPLUNKD_PROXY_PATH.match(path):
+            if response.status == 401:
+                state = "refused_changes" if write else "signed_out"
+                detail = f"Splunk answered 401 to {self.command} {path.split('/splunkd/__raw', 1)[-1][:80]}"
+            elif 200 <= response.status < 300:
+                state = "signed_in"
+        elif 300 <= response.status < 400 and LOGIN_REDIRECT.search(response.getheader("Location") or "") \
+                and not LOGIN_REDIRECT.search(path):
+            state, detail = "signed_out", "Splunk Web sent the view to its sign-in page"
+        elif write and LOGIN_REDIRECT.search(path) and response.status == 200 and \
+                any(value.startswith("splunkd_") for value in response.headers.get_all("Set-Cookie") or []):
+            state = "signed_in"
+        if state:
+            self.server.note_view_session(component, state, detail, write)
 
     def log_message(self, _format, *_args):
         # Browser requests can contain credentials or sensitive query parameters.
