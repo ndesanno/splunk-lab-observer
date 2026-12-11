@@ -26,6 +26,15 @@ the owner approved it.
     python -m observer.terminal approve "Add one exception to Hindsight on p-mgmt" --reason "Issue #13" \
         --effect "One finding shows as Risk accepted" --cleanup "The exception is revoked and its record deleted"
 
+Files the owner uploads in the observer's Inbox tab wait for Claude Code. `inbox list` and `inbox show`
+read them; `inbox install` asks the owner's approval for an install plan (exit 0 only if approved);
+`inbox done` or `inbox failed` records what happened. The install itself is done by Claude Code.
+
+    python -m observer.terminal inbox list
+    python -m observer.terminal inbox install 3f2a9c01d4e5 --plan "Deploy to the HQ search head cluster" \
+        --reason "PR build the owner uploaded" --effect "HQ app moves to build 100656" --cleanup "Reinstall build 100655"
+    python -m observer.terminal inbox done 3f2a9c01d4e5 --result "build 100656 on all three members"
+
 Commands never carry credentials; write only what the owner may see.
 """
 
@@ -36,6 +45,7 @@ from pathlib import Path
 
 from observer.assistant import Run
 from observer.coverage import CASES, Coverage
+from observer.inbox import Inbox, InboxError
 from observer.store import DEFAULT_DATA_DIR, Store, utc_now
 
 CURRENT = "terminal-run"  # file in the data directory naming the open session
@@ -70,6 +80,88 @@ def format_reading(reading):
               for item in reading.get("elements", [])]
     lines += ["text:", reading.get("text", "")]
     return "\n".join(lines)
+
+
+def describe(item):
+    details = item.get("details") or {}
+    what = (f"app {details.get('app_id')} version {details.get('version')} build {details.get('build')}"
+            if details.get("kind") == "app" else details.get("kind", "file"))
+    lines = [f"{item['id']}  {item['state']:9}  {item['name']}  {item['bytes']} bytes  uploaded {item['uploaded_at']}",
+             f"  sha256 {item['sha256']}", f"  {what}"]
+    if details.get("problem"):
+        lines.append(f"  problem: {details['problem']}")
+    if item.get("note"):
+        lines.append(f"  owner's note: {item['note']}")
+    return "\n".join(lines)
+
+
+def inbox_command(store, args):
+    inbox = Inbox(args.data_dir)
+    if args.action == "list":
+        items = inbox.items()
+        print("\n".join(describe(item) for item in items) if items else "The inbox is empty.")
+        return 0
+    if not args.item:
+        print("Name an item id from `inbox list`.", file=sys.stderr)
+        return 1
+    if args.action == "offer":
+        try:
+            item = inbox.offer(args.item, args.note)
+        except InboxError as error:
+            print(error, file=sys.stderr)
+            return 1
+        print(describe(item))
+        return 0
+    try:
+        item = inbox.get(args.item)
+    except KeyError:
+        print(f"No inbox item {args.item!r}", file=sys.stderr)
+        return 1
+    if args.action == "show":
+        print(describe(item))
+        for entry in item["history"]:
+            print(f"  {entry['at']} {entry['by']}: {entry['state']} {entry['text']}")
+        return 0
+    if args.action == "path":
+        print(inbox.path(args.item))
+        return 0
+    run = current_run(store, args.data_dir)
+    if run is None:
+        print("No open session; run `start` first so the owner sees this.", file=sys.stderr)
+        return 1
+    try:
+        if args.action == "install":
+            if item["state"] not in {"waiting", "declined", "failed"}:
+                print(f"Item is {item['state']}; only a waiting, declined or failed item can be proposed.", file=sys.stderr)
+                return 1
+            if not all([args.plan, args.reason, args.effect, args.cleanup]):
+                print("install needs --plan, --reason, --effect and --cleanup", file=sys.stderr)
+                return 1
+            inbox.update(args.item, "proposed", "Claude Code", args.plan, plan=args.plan, run_id=run.id)
+            decision = run.ask_approval(f"Install {item['name']} from the inbox: {args.plan}", {
+                "reason": args.reason, "expected_effect": args.effect, "cleanup": args.cleanup,
+                "file": f"{item['name']} sha256 {item['sha256']}"})
+            approved = decision["decision"] == "approved"
+            inbox.update(args.item, "approved" if approved else "declined", "owner", decision.get("note") or decision["decision"])
+            print(decision["decision"] + (f": {decision['note']}" if decision.get("note") else ""))
+            if approved:
+                print(inbox.path(args.item))
+            return 0 if approved else 1
+        if item["state"] != "approved":
+            print(f"Item is {item['state']}; record an outcome only for an approved install.", file=sys.stderr)
+            return 1
+        if not args.result:
+            print("Say what was observed with --result.", file=sys.stderr)
+            return 1
+        state = "installed" if args.action == "done" else "failed"
+        inbox.update(args.item, state, "Claude Code", args.result)
+        run.event("tool", name="Claude Code", input={"action": f"install {item['name']} from the inbox"},
+                  source="terminal on the lab PC", status="ok" if state == "installed" else "error", result=args.result)
+        print(f"{args.item} {state}")
+        return 0
+    except InboxError as error:
+        print(error, file=sys.stderr)
+        return 1
 
 
 def main(argv=None):
@@ -123,9 +215,20 @@ def main(argv=None):
     approve.add_argument("--effect", required=True, help="what changes in the lab")
     approve.add_argument("--cleanup", required=True, help="how it is put back")
     commands.add_parser("end", help="close the session").add_argument("summary", nargs="?", default="")
+    inbox = commands.add_parser("inbox", help="files the owner uploaded for Claude Code")
+    inbox.add_argument("action", choices=["list", "show", "path", "install", "done", "failed", "offer"])
+    inbox.add_argument("item", nargs="?", help="item id from `inbox list`; for offer, the file to leave for the owner")
+    inbox.add_argument("--note", default="", help="offer: what the file is")
+    inbox.add_argument("--plan", default="", help="install: where and how the file is installed")
+    inbox.add_argument("--reason", default="")
+    inbox.add_argument("--effect", default="")
+    inbox.add_argument("--cleanup", default="")
+    inbox.add_argument("--result", default="", help="done/failed: what was observed")
     args = parser.parse_args(argv)
 
     store = Store(args.data_dir)
+    if args.command == "inbox":
+        return inbox_command(store, args)
     if args.command == "start":
         previous = current_run(store, args.data_dir)
         if previous:
