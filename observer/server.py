@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from observer.auth import COOKIE_NAME, SESSION_LIFETIME_SECONDS, OwnerLogin
+from observer.inbox import InboxError
 from observer.setup_lan import DEFAULT_CONFIG_DIR, private_lan_address
 from observer.store import utc_now
 
@@ -40,7 +41,7 @@ class ObserverServer(ThreadingHTTPServer):
     # A Splunk page asks for dozens of files at once and a wall holds several pages.
     request_queue_size = 128
 
-    def __init__(self, address, upstream_url, auth_file=None, certfile=None, keyfile=None, lab=None, store=None, capture=None, monitor=None, assistant=None, coverage=None, checks=None):
+    def __init__(self, address, upstream_url, auth_file=None, certfile=None, keyfile=None, lab=None, store=None, capture=None, monitor=None, assistant=None, coverage=None, checks=None, inbox=None):
         secure_mode = any(item is not None for item in (auth_file, certfile, keyfile))
         if secure_mode and not all(item is not None for item in (auth_file, certfile, keyfile)):
             raise ValueError("LAN mode requires authentication, certificate, and private key files")
@@ -68,6 +69,7 @@ class ObserverServer(ThreadingHTTPServer):
         self.lab, self.store, self.capture, self.monitor, self.assistant = lab, store, capture, monitor, assistant
         self.coverage = coverage
         self.checks = checks
+        self.inbox = inbox
         self.tls_context = context
         self.summary_cache = (None, None)  # (store version and background status, summary)
         super().__init__(address, ObserverHandler)
@@ -322,6 +324,8 @@ class ObserverHandler(BaseHTTPRequestHandler):
             else:
                 done = self.server.checks.accept(str(body.get("id")), body.get("reason"))
             self._json(200 if done else 409, {"done": done} if done else {"error": "Only a check that is failing now can be accepted, with a reason"})
+        elif parts[:2] == ["api", "inbox"] and self.server.inbox:
+            self._inbox_route(parts[2:], query, get, post)
         elif parts[:2] == ["api", "assistant"] and self.server.assistant:
             self._assistant_route(parts[2:], query, get, post)
         elif len(parts) == 3 and parts[:2] == ["api", "packages"] and get:
@@ -339,6 +343,66 @@ class ObserverHandler(BaseHTTPRequestHandler):
                 self._send(404, b"Not found", "text/plain; charset=utf-8")
             else:
                 self._send(200, capture_path.read_bytes(), "image/jpeg", cache="private, max-age=86400")
+        else:
+            self._send(404, b"Not found", "text/plain; charset=utf-8")
+
+    def _inbox_route(self, parts, query, get, post):
+        """Files the owner hands to Claude Code. The observer stores and inspects them; it never installs them."""
+        inbox = self.server.inbox
+        if parts == [] and get:
+            self._json(200, {"items": inbox.items(), "max_bytes": inbox.max_bytes, "min_free_bytes": inbox.min_free_bytes})
+        elif parts == [] and post:
+            if "Transfer-Encoding" in self.headers:
+                self._json(411, {"error": "Send the file with a Content-Length"})
+                return
+            if self.headers.get("Content-Type", "") != "application/octet-stream":
+                self._json(400, {"error": "Send the file as application/octet-stream"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                self._json(411, {"error": "Send the file with a Content-Length"})
+                return
+            try:
+                if length > inbox.max_bytes or length <= 0:
+                    raise InboxError("The file is empty" if length <= 0 else
+                                     f"The file is larger than {inbox.max_bytes // (1024 * 1024)} MB")
+                self.body_read = True
+                item = inbox.receive(self.rfile, length, query.get("name", [""])[0], query.get("note", [""])[0])
+            except InboxError as error:
+                self.body_read = False  # the body may be partly unread, so the connection is closed after this reply
+                self._json(400, {"error": str(error)})
+                return
+            except OSError:
+                self.close_connection = True
+                self._json(500, {"error": "The upload could not be saved"})
+                return
+            self._json(201, {"item": item})
+        elif len(parts) == 2 and parts[1] == "download" and get:
+            try:
+                item, path = inbox.get(parts[0]), inbox.path(parts[0])
+            except KeyError:
+                self._send(404, b"Not found", "text/plain; charset=utf-8")
+                return
+            body = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{item["name"]}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self._end_headers()
+            self.wfile.write(body)
+        elif len(parts) == 2 and parts[1] == "remove" and post:
+            try:
+                item = inbox.remove(parts[0])
+            except KeyError:
+                self._json(404, {"error": "unknown_item"})
+                return
+            except InboxError as error:
+                self._json(409, {"error": str(error)})
+                return
+            self._json(200, {"removed": item["id"]})
         else:
             self._send(404, b"Not found", "text/plain; charset=utf-8")
 
@@ -684,8 +748,18 @@ class ObserverHandler(BaseHTTPRequestHandler):
         self.body_read = True
         body = self.rfile.read(length) if length else None
         headers = {key: value for key, value in self.headers.items() if key.lower() not in HOP_HEADERS | {"host", "content-length"}}
-        if self.server.login and "Cookie" in headers:
-            forwarded = [item.strip() for item in headers["Cookie"].split(";") if not item.strip().startswith(COOKIE_NAME + "=")]
+        if "Cookie" in headers:
+            # A Splunk Web opened directly on this host sets its cookies (named after port 8000) for
+            # "/", and cookies ignore ports, so the browser also sends them here next to this
+            # component's own. Browsers list the longer path first: keep only the first of each name,
+            # or Splunk reads the other session's CSRF token and refuses every POST with 401.
+            forwarded, seen = [], set()
+            for item in headers["Cookie"].split(";"):
+                name = item.strip().split("=", 1)[0]
+                if not item.strip() or name in seen or (self.server.login and name == COOKIE_NAME):
+                    continue
+                seen.add(name)
+                forwarded.append(item.strip())
             if forwarded:
                 headers["Cookie"] = "; ".join(forwarded)
             else:
@@ -746,9 +820,10 @@ class ObserverHandler(BaseHTTPRequestHandler):
 
 
 def create_server(address=("127.0.0.1", 8765), router_url="http://127.0.0.1:8190", *, auth_file=None, certfile=None, keyfile=None,
-                  lab=None, store=None, capture=None, monitor=None, assistant=None, coverage=None, checks=None):
+                  lab=None, store=None, capture=None, monitor=None, assistant=None, coverage=None, checks=None, inbox=None):
     return ObserverServer(address, router_url, auth_file=auth_file, certfile=certfile, keyfile=keyfile,
-                          lab=lab, store=store, capture=capture, monitor=monitor, assistant=assistant, coverage=coverage, checks=checks)
+                          lab=lab, store=store, capture=capture, monitor=monitor, assistant=assistant, coverage=coverage, checks=checks,
+                          inbox=inbox)
 
 
 def main():
@@ -756,6 +831,7 @@ def main():
     from observer.capture import Capture
     from observer.checks import Checks
     from observer.coverage import Coverage
+    from observer.inbox import Inbox
     from observer.lab import DEFAULT_SPLUNK_CONFIG, Lab, OperatorAccount, PodmanSplunkSource
     from observer.monitor import Monitor
     from observer.store import DEFAULT_DATA_DIR, Store
@@ -781,7 +857,8 @@ def main():
     coverage = Coverage(store, lab, args.config_dir)
     assistant = Assistant(lab, store, args.config_dir, monitor, operator, capture, coverage)
     checks = Checks(lab, store, coverage, args.config_dir, assistant.lab_state, capture.read_pages)
-    options = dict(lab=lab, store=store, capture=capture, monitor=monitor, assistant=assistant, coverage=coverage, checks=checks)
+    options = dict(lab=lab, store=store, capture=capture, monitor=monitor, assistant=assistant, coverage=coverage, checks=checks,
+                   inbox=Inbox(args.data_dir))
     if args.lan_address:
         address = private_lan_address(args.lan_address)
         server = create_server(

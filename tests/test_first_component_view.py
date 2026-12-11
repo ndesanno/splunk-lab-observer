@@ -73,6 +73,13 @@ class ComponentViewTest(unittest.TestCase):
         _status, headers, _body = call(self.port, "GET", "/lab/p-sh2/en-US/")
         self.assertIn("session_id_8000=abc; HttpOnly; Path=/lab/p-sh2/", header(headers, "Set-Cookie"))
 
+    def test_a_direct_splunk_web_cookie_for_root_does_not_reach_the_component(self):
+        # The browser lists this component's cookies (longer path) before a same-named one that a
+        # Splunk Web opened directly on this host set for "/"; only the component's own is forwarded.
+        call(self.port, "GET", "/lab/p-sh1/en-US/", headers={
+            "Cookie": "splunkweb_csrf_token_8000=mine; splunkd_8000=key; splunkweb_csrf_token_8000=direct; splunkd_8000=other"})
+        self.assertEqual(self.router.last_cookie, "splunkweb_csrf_token_8000=mine; splunkd_8000=key")
+
     def test_unknown_and_unrouted_paths_are_refused(self):
         self.assertEqual(call(self.port, "GET", "/lab/p-uf/en-US/")[0], 404)
         self.assertEqual(call(self.port, "GET", "/lab/not-in-the-lab/en-US/")[0], 404)

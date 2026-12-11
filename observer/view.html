@@ -175,6 +175,7 @@
     <button role="tab" data-tab="architecture" aria-selected="false">Architecture</button>
     <button role="tab" data-tab="coverage" aria-selected="false">Coverage</button>
     <button role="tab" data-tab="checks" aria-selected="false">Checks</button>
+    <button role="tab" data-tab="inbox" aria-selected="false">Inbox</button>
     <button role="tab" data-tab="overview" aria-selected="false">Overview</button>
     <button role="tab" data-tab="changes" aria-selected="false">Changes</button>
   </nav>
@@ -406,12 +407,12 @@
   // The wall stays in the page while other tabs show, and its tiles are never moved in the
   // document: moving an iframe reloads it, so order comes from CSS and only headers,
   // previews, and footers are rebuilt on refresh.
-  const panes = {wall: h('div', {}), architecture: h('div', {hidden: true}), coverage: h('div', {hidden: true}), checks: h('div', {hidden: true}), overview: h('div', {hidden: true}), changes: h('div', {hidden: true})};
+  const panes = {wall: h('div', {}), architecture: h('div', {hidden: true}), coverage: h('div', {hidden: true}), checks: h('div', {hidden: true}), inbox: h('div', {hidden: true}), overview: h('div', {hidden: true}), changes: h('div', {hidden: true})};
   const wallTop = h('div', {});
   const grid = h('div', {class: 'wall'});
   const tileNodes = new Map();  // component id -> {node, live}
   panes.wall.append(wallTop, grid);
-  document.getElementById('main').append(panes.wall, panes.architecture, panes.coverage, panes.checks, panes.overview, panes.changes);
+  document.getElementById('main').append(panes.wall, panes.architecture, panes.coverage, panes.checks, panes.inbox, panes.overview, panes.changes);
 
   // The focused view and tab are kept in the address, so a reload or a bookmark comes back to them.
   function writeAddress() {
@@ -437,6 +438,7 @@
     if (tab === 'architecture') { panes.architecture.replaceChildren(renderArchitecture()); requestAnimationFrame(drawArchitectureLinks); }
     if (tab === 'coverage') renderCoverage();
     if (tab === 'checks') renderChecks();
+    if (tab === 'inbox') renderInbox();
     if (tab === 'overview') panes.overview.replaceChildren(renderOverview());
     if (tab === 'changes') panes.changes.replaceChildren(renderChanges());
     renderFocus();
@@ -1212,6 +1214,91 @@
           h('td', {}, stamp(checked)));
       }))));
     return wrapper;
+  }
+
+  // --- inbox: files the owner hands to Claude Code --------------------------------------
+  // The observer stores and inspects an upload; Claude Code, in the terminal conversation, decides
+  // where it goes and asks approval in the Claude panel before installing it.
+  const inbox = {data: null, error: null, timer: null, upload: null, form: null};
+  const megabytes = bytes => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  const INBOX_STATE = {waiting: ['warn', 'waiting for Claude'], proposed: ['warn', 'waiting for your approval'], approved: ['ok', 'approved, installing'],
+    declined: ['bad', 'declined'], installed: ['ok', 'installed'], failed: ['bad', 'install failed'], for_owner: ['owner', 'from Claude']};
+  async function loadInbox() {
+    clearTimeout(inbox.timer);
+    try { inbox.data = await api('/observer/api/inbox'); inbox.error = null; }
+    catch (error) { inbox.error = error.message; }
+    inbox.timer = null;
+    if (tab !== 'inbox') return;
+    if (!inbox.upload) renderInbox();
+    inbox.timer = setTimeout(loadInbox, 5000);
+  }
+  function sendToInbox(file, note) {
+    if (inbox.data && file.size > inbox.data.max_bytes) { inbox.error = `${file.name} is larger than ${megabytes(inbox.data.max_bytes)}.`; renderInbox(); return; }
+    const request = new XMLHttpRequest();
+    inbox.upload = {name: file.name, sent: 0, total: file.size};
+    request.open('POST', `/observer/api/inbox?name=${encodeURIComponent(file.name)}&note=${encodeURIComponent(note)}`);
+    request.setRequestHeader('Content-Type', 'application/octet-stream');
+    request.upload.onprogress = event => { inbox.upload.sent = event.loaded; renderInbox(); };
+    request.onload = () => {
+      inbox.upload = null;
+      if (request.status === 401) { window.location.assign('/observer/login'); return; }
+      let reply = null;
+      try { reply = JSON.parse(request.responseText); } catch (_error) { /* not JSON */ }
+      inbox.error = request.status === 201 ? null : (reply && reply.error) || `Upload failed: HTTP ${request.status}`;
+      if (request.status === 201) inbox.form = null;
+      loadInbox();
+    };
+    request.onerror = () => { inbox.upload = null; inbox.error = 'The upload was cut off. The observer may have refused it (size or free disk).'; loadInbox(); };
+    request.send(file);
+    renderInbox();
+  }
+  async function removeFromInbox(item) {
+    if (!window.confirm(`Remove ${item.name} from the inbox? The stored file is deleted.`)) return;
+    try { await post(`/observer/api/inbox/${encodeURIComponent(item.id)}/remove`); inbox.error = null; }
+    catch (error) { inbox.error = error.message; }
+    loadInbox();
+  }
+  function renderInbox() {
+    const pane = panes.inbox;
+    if (!inbox.timer && !inbox.loading) { inbox.loading = true; loadInbox().finally(() => { inbox.loading = false; }); }
+    if (!inbox.form) {
+      const file = h('input', {type: 'file', 'aria-label': 'File for Claude'});
+      const note = h('textarea', {rows: 2, maxlength: 2000, placeholder: 'What is it? e.g. “PR #12 build of the HQ app”', 'aria-label': 'Note for Claude', style: 'width:100%'});
+      const send = h('button', {class: 'primary', type: 'submit'}, 'Send to Claude');
+      inbox.form = h('form', {class: 'card', style: 'margin-bottom:.8rem', onsubmit: event => {
+        event.preventDefault();
+        if (!file.files.length) { inbox.error = 'Choose a file first.'; renderInbox(); return; }
+        sendToInbox(file.files[0], note.value.trim());
+      }}, h('div', {class: 'row'}, file, send), h('div', {style: 'margin-top:.4rem'}, note));
+    }
+    const parts = [h('p', {class: 'muted'}, 'Upload a file for Claude Code. The observer keeps it private on the lab PC, records its SHA-256 and reads an app package’s app.conf without unpacking it. ',
+      'Nothing is installed from here: tell Claude Code in the terminal, and it asks your approval in the Claude panel before installing. Files Claude Code leaves for you show as “from Claude”.'),
+      inbox.form];
+    for (const control of inbox.form.querySelectorAll('input, textarea, button')) control.disabled = Boolean(inbox.upload);
+    if (inbox.upload) parts.push(h('div', {class: 'notice'}, `Uploading ${inbox.upload.name}: ${megabytes(inbox.upload.sent)} of ${megabytes(inbox.upload.total)}`,
+      h('progress', {max: String(inbox.upload.total || 1), value: String(inbox.upload.sent), style: 'width:100%'})));
+    if (inbox.error) parts.push(h('div', {class: 'notice', role: 'alert'}, inbox.error));
+    const items = inbox.data ? inbox.data.items : [];
+    if (inbox.data && !items.length) parts.push(h('p', {class: 'muted'}, 'The inbox is empty.'));
+    for (const item of items) {
+      const [tone, label] = INBOX_STATE[item.state] || ['', item.state];
+      const details = item.details || {};
+      const facts = [['Size', megabytes(item.bytes)], ['SHA-256', h('code', {style: 'word-break:break-all'}, item.sha256)], ['Uploaded', stamp(item.uploaded_at)], ['Item', h('code', {}, item.id)]];
+      if (details.kind === 'app') facts.push(['App', `${details.app_id}${details.label ? ` (${details.label})` : ''}`], ['Version', `${details.version || '?'} build ${details.build || '?'}`]);
+      else facts.push(['Kind', details.kind || 'file']);
+      if (item.plan) facts.push(['Claude’s plan', item.plan]);
+      parts.push(h('div', {class: 'card', style: 'margin-bottom:.6rem'},
+        h('div', {class: 'row'}, h('strong', {}, item.name), h('span', {class: `badge ${tone}`}, label),
+          h('a', {class: 'small', href: `/observer/api/inbox/${encodeURIComponent(item.id)}/download`, download: item.name}, 'Download'),
+          item.state === 'proposed' ? h('button', {class: 'small primary', type: 'button', onclick: () => setAssistantOpen(true)}, 'Open the approval') : null,
+          item.state === 'approved' ? null : h('button', {class: 'small danger', type: 'button', onclick: () => removeFromInbox(item)}, 'Remove')),
+        details.problem ? h('div', {class: 'notice', style: 'margin:.4rem 0'}, details.problem) : null,
+        item.note ? h('p', {}, item.note) : null,
+        h('dl', {style: 'display:grid;grid-template-columns:max-content 1fr;gap:.15rem .6rem;margin:.3rem 0'}, facts.map(([key, value]) => [h('dt', {class: 'muted'}, key), h('dd', {style: 'margin:0'}, value)])),
+        h('details', {}, h('summary', {class: 'muted'}, `History (${item.history.length})`),
+          h('ul', {}, item.history.map(entry => h('li', {}, stamp(entry.at), ` ${entry.by}: ${entry.state}${entry.text ? ` — ${entry.text}` : ''}`))))));
+    }
+    pane.replaceChildren(...parts);
   }
 
   function renderChanges() {
